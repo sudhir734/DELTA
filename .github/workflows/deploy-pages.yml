@@ -1,0 +1,69 @@
+name: Deploy DELTA Dashboard to GitHub Pages
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - "dashboard/**"
+      - ".github/workflows/deploy-pages.yml"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      # Configure Settings -> Variables -> Actions -> VITE_API_BASE_URL (public Render HTTPS URL).
+      # NEVER place private API keys or tokens in VITE_* repository variables.
+      VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - name: Validate public backend URL variable
+        run: |
+          if [ -z "${VITE_API_BASE_URL}" ]; then
+            echo "Set repository variable VITE_API_BASE_URL (e.g. https://delta-api.onrender.com) before deploying." >&2
+            exit 1
+          fi
+      - name: Compute Vite base path for GitHub Pages
+        run: |
+          REPO_NAME="${{ github.event.repository.name }}"
+          OWNER_PAGES="${{ github.repository_owner }}.github.io"
+          if [ "${REPO_NAME}" = "${OWNER_PAGES}" ]; then
+            echo "VITE_BASE_PATH=/" >> "$GITHUB_ENV"
+          else
+            echo "VITE_BASE_PATH=/${REPO_NAME}/" >> "$GITHUB_ENV"
+          fi
+      - name: Install, test, and build dashboard
+        working-directory: dashboard
+        run: |
+          npm ci
+          npx tsc -b
+          npm test -- --run
+          npm run build
+          cp dist/index.html dist/404.html
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dashboard/dist
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

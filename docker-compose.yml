@@ -1,0 +1,57 @@
+services:
+  delta-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: delta-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      API_HOST: "0.0.0.0"
+      PORT: "8000"
+      API_PORT: "8000"
+      DATABASE_PATH: "/app/data/delta.sqlite3"
+      REPORTS_DIR: "/app/reports"
+    volumes:
+      - delta_data:/app/data
+      - delta_reports:/app/reports
+      - delta_backups:/app/backups
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; p=os.environ.get('PORT','8000'); urllib.request.urlopen(f'http://127.0.0.1:{p}/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:2.50.14
+    container_name: delta-n8n
+    restart: unless-stopped
+    depends_on:
+      delta-api:
+        condition: service_healthy
+    environment:
+      N8N_HOST: "${N8N_HOST:-n8n.your-domain.example}"
+      N8N_PORT: "5678"
+      N8N_PROTOCOL: "https"
+      WEBHOOK_URL: "${N8N_WEBHOOK_PUBLIC_URL:-https://n8n.your-domain.example/}"
+      N8N_ENCRYPTION_KEY: "${N8N_ENCRYPTION_KEY}"
+      GENERIC_TIMEZONE: "UTC"
+      # Point to hosted public HTTPS URL or compose service DNS (https://api.your-domain.example)
+      DELTA_API_BASE_URL: "${DELTA_API_BASE_URL:-https://api.your-domain.example}"
+      DELTA_ADMIN_TELEGRAM_CHAT_ID: "${DELTA_ADMIN_TELEGRAM_CHAT_ID:-REPLACE_WITH_ADMIN_TELEGRAM_CHAT_ID}"
+      DELTA_ALLOWED_TELEGRAM_IDS: "${DELTA_ALLOWED_TELEGRAM_IDS:-}"
+      DELTA_REPORT_PERIOD: "${DELTA_REPORT_PERIOD:-daily}"
+    volumes:
+      - n8n_data:/home/node/.n8n
+    ports:
+      - "127.0.0.1:5678:5678"
+
+volumes:
+  delta_data:
+  delta_reports:
+  delta_backups:
+  n8n_data:

@@ -1,0 +1,39 @@
+# DELTA — Unrestricted Cloud Build Pipeline for React Dashboard (Stage H / M15.1)
+# Avoids Windows Application Control Rollup blocks by testing & building inside Linux Node 22.
+# Usage (replace URL & bucket before running):
+#   gcloud builds submit --config deploy/cloudbuild-dashboard.yaml \
+#     --substitutions "_API_BASE_URL=https://delta-api-xxxxxxxxxx-el.a.run.app,_DIST_BUCKET=gs://YOUR_DASHBOARD_BUCKET" .
+
+substitutions:
+  _API_BASE_URL: https://REPLACE_CLOUD_RUN_URL
+  _DIST_BUCKET: ""
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+steps:
+  - name: node:22-slim
+    id: test-and-build-dashboard
+    dir: dashboard
+    entrypoint: sh
+    args:
+      - -ceu
+      - |
+        npm ci
+        npm test -- --run
+        VITE_API_BASE_URL="${_API_BASE_URL}" npm run build
+    env:
+      - _API_BASE_URL=${_API_BASE_URL}
+
+  # Optional static upload when _DIST_BUCKET is supplied (e.g., gs://my-delta-dashboard)
+  - name: gcr.io/cloud-builders/gsutil
+    id: optional-gcs-sync
+    entrypoint: sh
+    args:
+      - -ceu
+      - |
+        if [ -n "${_DIST_BUCKET}" ]; then
+          gsutil -m rsync -r -d dashboard/dist "${_DIST_BUCKET}"
+        else
+          echo "Skipping GCS sync (_DIST_BUCKET not set); dist built cleanly."
+        fi

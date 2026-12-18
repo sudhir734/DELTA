@@ -1,0 +1,4763 @@
+{
+  "name": "DELTA — Master Security, Intelligence, Monitoring & Telegram Platform",
+  "nodes": [
+    {
+      "parameters": {
+        "updates": [
+          "message"
+        ],
+        "additionalFields": {}
+      },
+      "id": "b1245694-7308-52a9-ba79-ac29b6d542b2",
+      "name": "Telegram Trigger",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -2400,
+        -700
+      ],
+      "webhookId": "delta-master-telegram-trigger",
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA Telegram Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// Central Always-Online Telegram Router for all M1-M14 capabilities + bare target auto-detection.\nconst msg = $json.message ?? $json.edited_message ?? {};\nconst chatId = msg.chat?.id ?? null;\nconst userId = msg.from?.id ?? chatId;\nconst username = String(msg.from?.username ?? msg.from?.first_name ?? 'analyst').slice(0, 64);\nconst updateId = $json.update_id ?? msg.message_id ?? Date.now();\nconst rawText = String(msg.text ?? '').trim();\nconst corrId = `tg-${String(chatId ?? '0')}-${String(msg.message_id ?? Date.now())}`;\n\n// Dedup duplicate Telegram update deliveries (secondary to backend persistence)\nconst staticData = $getWorkflowStaticData('global');\nif (!Array.isArray(staticData.seenTelegramUpdates)) staticData.seenTelegramUpdates = [];\nconst dedupToken = `${String(chatId)}:${String(updateId)}`;\nconst isDuplicate = Boolean(chatId && staticData.seenTelegramUpdates.includes(dedupToken));\nif (chatId && !isDuplicate) {\n  staticData.seenTelegramUpdates.push(dedupToken);\n  if (staticData.seenTelegramUpdates.length > 500) {\n    staticData.seenTelegramUpdates = staticData.seenTelegramUpdates.slice(-500);\n  }\n}\n\n// Enforce optional allowlist if configured in hosted environment\nconst _readCfg = (k, d = '') => {\n  try { if (typeof $vars !== 'undefined' && $vars && $vars[k] !== undefined && $vars[k] !== null && String($vars[k]).trim() !== '') return String($vars[k]); } catch (_) {}\n  try { if (typeof $env !== 'undefined' && $env && $env[k] !== undefined && $env[k] !== null && String($env[k]).trim() !== '') return String($env[k]); } catch (_) {}\n  return d;\n};\nconst allowRaw = String(_readCfg('DELTA_ALLOWED_TELEGRAM_IDS', '')).trim();\nlet authorized = true;\nif (allowRaw) {\n  const allowedSet = new Set(allowRaw.split(',').map((s) => s.trim()).filter(Boolean));\n  authorized = allowedSet.has(String(userId)) || allowedSet.has(String(chatId));\n}\n\n// Verify hosted API base URL is configured and never points to local-only addresses\nconst baseUrl = String(_readCfg('DELTA_API_BASE_URL', '')).trim().replace(/\\/+$/, '');\nconst isLocalHost = /^https?:\\/\\/(?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|\\[::1\\])(?::\\d+)?(?:\\/|$)/i.test(baseUrl);\nconst configOk = Boolean(baseUrl) && !isLocalHost;\n\nconst tokens = rawText ? rawText.split(/\\s+/) : [];\nconst headRaw = tokens[0] || '';\nconst head = headRaw.startsWith('/') ? headRaw.split('@')[0].toLowerCase() : '';\nconst arg = tokens.slice(1).join(' ').trim();\n\n// Auto-detect plain text targets when no slash command is provided\nconst looksLikeUrl = /^https?:\\/\\/\\S+/i.test(rawText);\nconst looksLikeIp = /^(?:\\d{1,3}\\.){3}\\d{1,3}$/.test(rawText) || (rawText.includes(':') && /^[0-9a-fA-F:]+$/.test(rawText));\nconst looksLikeDomain = /^[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$/.test(rawText);\n\nlet group = 'local';\nlet action = 'local_usage';\nlet target = arg;\nlet pathParam = '';\nlet queryPeriod = 'daily';\nlet historyOffset = 0;\nlet isHeavy = false;\nlet label = 'request';\n\nif (!authorized) {\n  action = 'local_unauthorized';\n} else if (!configOk) {\n  action = 'local_config_error';\n} else if (head === '/start' || head === '/help') {\n  action = 'local_help';\n} else if (head === '/id') {\n  action = 'local_id';\n} else if (head === '/overview') {\n  group = 'core'; action = 'api_overview'; label = 'SOC dashboard overview';\n} else if (head === '/status') {\n  group = 'core'; action = 'api_status'; label = 'service status check';\n} else if (['/scan', '/url', '/domain', '/ip'].includes(head) && arg) {\n  group = 'core'; action = 'api_scan'; target = arg; label = `threat scan (${arg})`;\n} else if (!head && (looksLikeUrl || looksLikeIp || looksLikeDomain)) {\n  group = 'core'; action = 'api_scan'; target = rawText; label = `threat scan (${rawText})`;\n} else if (head === '/history') {\n  const page = Math.max(1, Number.parseInt(arg || '1', 10) || 1);\n  group = 'core'; action = 'api_history'; historyOffset = (page - 1) * 10; label = 'scan history';\n} else if (head === '/report') {\n  const p = arg.toLowerCase();\n  if (!p || p === 'daily' || p === 'weekly') {\n    group = 'core'; action = 'api_report_summary'; queryPeriod = p === 'weekly' ? 'weekly' : 'daily'; label = `${queryPeriod} report`;\n  } else {\n    group = 'core'; action = 'api_report_id'; pathParam = arg; label = `report ${arg}`;\n  }\n} else if (head === '/intel' && arg) {\n  group = 'intel'; action = 'api_intel'; target = arg; isHeavy = true; label = `domain/IP intel (${arg})`;\n} else if (head === '/discover' && arg) {\n  group = 'intel'; action = 'api_discovery'; target = arg; isHeavy = true; label = `subdomain discovery (${arg})`;\n} else if (head === '/cve' && arg) {\n  group = 'vuln'; action = 'api_cve'; pathParam = arg.toUpperCase(); label = `CVE lookup (${pathParam})`;\n} else if (head === '/vulns' && arg) {\n  group = 'vuln'; action = 'api_vulns'; target = arg; isHeavy = true; label = `vulnerability assessment (${arg})`;\n} else if (head === '/vulnreport' && arg) {\n  group = 'vuln'; action = 'api_vulnreport'; pathParam = arg; label = 'vulnerability report';\n} else if (head === '/repo' && arg) {\n  group = 'repo_deps'; action = 'api_repo'; target = arg; isHeavy = true; label = `repository scan (${arg})`;\n} else if (head === '/repo_status' && arg) {\n  group = 'repo_deps'; action = 'api_repo_status'; pathParam = arg; label = 'repository status';\n} else if (head === '/repo_report' && arg) {\n  group = 'repo_deps'; action = 'api_repo_report'; pathParam = arg; label = 'repository report';\n} else if ((head === '/deps' || head === '/supplychain') && arg) {\n  group = 'repo_deps'; action = 'api_deps'; target = arg; isHeavy = true; label = `dependency & secret intel (${arg})`;\n} else if ((head === '/deps_status' || head === '/deps_report') && arg) {\n  group = 'repo_deps'; action = 'api_deps_report'; pathParam = arg; label = 'dependency report';\n} else if (head === '/investigate' && arg) {\n  group = 'm13_m14'; action = 'api_investigate'; target = arg; isHeavy = true; label = `unified investigation (${arg})`;\n} else if (head === '/investigations') {\n  group = 'm13_m14'; action = 'api_investigations'; label = 'investigations list';\n} else if (head === '/investigation_report' && arg) {\n  group = 'm13_m14'; action = 'api_investigation_report'; pathParam = arg; label = 'investigation report';\n} else if (head === '/monitor_list') {\n  group = 'm13_m14'; action = 'api_monitor_list'; label = 'monitored assets';\n} else if (head === '/monitor_add' && arg) {\n  group = 'm13_m14'; action = 'api_monitor_add'; target = arg; label = `register monitored asset (${arg})`;\n} else if (head === '/monitor_scan' && arg) {\n  group = 'm13_m14'; action = 'api_monitor_scan'; pathParam = arg; isHeavy = true; label = `monitoring scan (${arg})`;\n} else if (head === '/monitor_alerts') {\n  group = 'm13_m14'; action = 'api_monitor_alerts'; label = 'monitoring alerts';\n} else if (head === '/monitor_ack' && arg) {\n  group = 'm13_m14'; action = 'api_monitor_ack'; pathParam = arg; label = `acknowledge alert ${arg}`;\n} else if (head === '/hunt') {\n  group = 'm13_m14'; action = 'api_hunt'; isHeavy = true; label = 'threat hunt';\n}\n\nreturn [{\n  json: {\n    is_duplicate: isDuplicate,\n    is_telegram_interactive: true,\n    chat_id: chatId,\n    telegram_user_id: userId,\n    username,\n    raw_command: head || 'text',\n    group,\n    action,\n    target,\n    path_param: pathParam,\n    query_period: queryPeriod,\n    history_offset: historyOffset,\n    is_heavy: isHeavy,\n    config_ok: configOk,\n    command_label: label,\n    correlation_id: corrId,\n    received_at: new Date().toISOString(),\n  }\n}];\n"
+      },
+      "id": "525683b3-c224-5332-9bb8-e3623d776c15",
+      "name": "Authorize & Route Telegram Command",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -2120,
+        -700
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c420e445-6290-503f-8fee-f9c42f714d76",
+              "leftValue": "={{ $json.is_duplicate }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "e3869cf2-bbb4-54af-8e9a-2a41fe489625",
+      "name": "Is Duplicate Telegram Update?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -1860,
+        -700
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: { ok: true, duplicate_suppressed: true, correlation_id: $json.correlation_id } }];"
+      },
+      "id": "6e2fa622-37a4-5115-9d18-b6d8fd20cf1e",
+      "name": "Suppress Duplicate Telegram Update",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1600,
+        -900
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "7dcabd65-1276-5f89-8681-6cbfd0839baf",
+              "leftValue": "={{ $json.is_heavy && $json.config_ok }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "70c93ad2-f0e8-57ad-8c70-3612acce4311",
+      "name": "Send Processing Ack?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -1600,
+        -640
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ String($json.chat_id) }}",
+        "text": "={{ 'Processing DELTA ' + $json.command_label + '... (Ref: ' + $json.correlation_id + ')' }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "ccac1c5c-69ac-554d-90f9-5929016f3dee",
+      "name": "Send Processing Ack",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        -1340,
+        -760
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA Telegram Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: $('Authorize & Route Telegram Command').item.json }];"
+      },
+      "id": "47050cef-da88-5f90-91bb-e063dd11426d",
+      "name": "Restore Parsed Command Context",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1080,
+        -760
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.group }}",
+                    "rightValue": "local",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "local"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.group }}",
+                    "rightValue": "core",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "core"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.group }}",
+                    "rightValue": "intel",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "intel"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.group }}",
+                    "rightValue": "vuln",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "vuln"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.group }}",
+                    "rightValue": "repo_deps",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "repo_deps"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.group }}",
+                    "rightValue": "m13_m14",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "m13_m14"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "1f257502-2dcf-5b88-b0aa-1b07b4369753",
+      "name": "Route Command Family",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        -820,
+        -640
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_status",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_status"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_overview",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_overview"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_scan",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_scan"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_history",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_history"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_report_summary",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_report_summary"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_report_id",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_report_id"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "3b2204b1-5daa-5b44-8c7a-a7e158513356",
+      "name": "Switch Core Commands",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        -520,
+        -780
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_intel",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_intel"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_discovery",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_discovery"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "7c0c357b-b62f-5987-9d59-e47927e6a60b",
+      "name": "Switch Intel Commands",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        -520,
+        -540
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_cve",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_cve"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_vulns",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_vulns"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_vulnreport",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_vulnreport"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "cb6b6852-38cd-5829-83f4-ef19ab3e22c7",
+      "name": "Switch Vuln Commands",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        -520,
+        -340
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_repo",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_repo"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_repo_status",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_repo_status"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_repo_report",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_repo_report"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_deps",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_deps"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_deps_report",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_deps_report"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "60dc7a4b-fa83-510e-8e4f-9d6eeeb91928",
+      "name": "Switch Repo & Deps Commands",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        -520,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_investigate",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_investigate"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_investigations",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_investigations"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_investigation_report",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_investigation_report"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_monitor_list",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_monitor_list"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_monitor_add",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_monitor_add"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_monitor_scan",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_monitor_scan"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_monitor_alerts",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_monitor_alerts"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_monitor_ack",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_monitor_ack"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "api_hunt",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "api_hunt"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "74023220-23fb-50cb-aff4-6601a9be7ea5",
+      "name": "Switch M13 & M14 Commands",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        -520,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/status' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        }
+      },
+      "id": "1c34c20e-8aaa-55e5-8b16-bd5478adedc8",
+      "name": "API Status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        -900
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/dashboard/overview?days=14' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        }
+      },
+      "id": "945ab22c-2cf8-5478-b2e4-7ab16ef84cca",
+      "name": "API Overview",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        -850
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/scan' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 65000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ target: $json.target }) }}"
+      },
+      "id": "9839099a-e784-5c25-9a9f-8e1a6dcf4dde",
+      "name": "API Scan",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        -800
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/history?limit=10&offset=' + String($json.history_offset ?? 0) }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        }
+      },
+      "id": "065c174b-a52b-5037-99f0-46f7f2f6566c",
+      "name": "API History",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        -700
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/reports/summary?period=' + encodeURIComponent($json.query_period || 'daily') }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        }
+      },
+      "id": "5b1d56c0-3ea2-5e57-8d8d-2d43c415844b",
+      "name": "API Report Summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        -600
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/reports/' + encodeURIComponent($json.path_param) }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        }
+      },
+      "id": "5c5fb721-59ae-5e89-ad74-6ec7737471b9",
+      "name": "API Report Detail",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        -500
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/intel/analyze' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 65000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ target: $json.target }) }}"
+      },
+      "id": "2320c3c0-5ae5-5bea-884e-071f1514dc33",
+      "name": "API Domain & IP Intel",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        -400
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/discovery/scan' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 65000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ target: $json.target, include_crawl: true }) }}"
+      },
+      "id": "d8e0d3ba-d97f-556a-8950-f70dc3830729",
+      "name": "API Discovery Scan",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        -300
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/vulnerabilities/cve/' + encodeURIComponent($json.path_param) }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        }
+      },
+      "id": "992b4fe6-6aa5-5d43-b581-5501b889b5fa",
+      "name": "API CVE Lookup",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        -200
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/vulnerabilities/assess' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 65000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ target: $json.target }) }}"
+      },
+      "id": "0303d457-80e7-5e6d-a2d2-3567dfe45c46",
+      "name": "API Vuln Assess",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        -100
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/vulnerabilities/assessments/' + encodeURIComponent($json.path_param) }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        }
+      },
+      "id": "e002ae19-32d6-5ec9-878f-c278dc60f3fd",
+      "name": "API Vuln Report",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/repos/scan' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 65000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ target: $json.target }) }}"
+      },
+      "id": "1e1072b0-b899-52cd-9e71-cb4f80219269",
+      "name": "API Repo Scan",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        100
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/repos/scans/' + encodeURIComponent($json.path_param) + '/status' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        }
+      },
+      "id": "f6cba243-b7ae-58c4-a930-f7016dd54981",
+      "name": "API Repo Status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        200
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/repos/scans/' + encodeURIComponent($json.path_param) }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        }
+      },
+      "id": "8cf6d7d1-5b5d-54a4-85c4-ffb10c115a23",
+      "name": "API Repo Report",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/dependencies/scan' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 65000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ target: $json.target, include_registry: true, include_vulnerabilities: true }) }}"
+      },
+      "id": "4919bc07-1b6a-5c95-8eeb-1f3dd230410b",
+      "name": "API Dependency Scan",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        400
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/dependencies/scans/' + encodeURIComponent($json.path_param) + '/report' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        }
+      },
+      "id": "f93aeab2-75f3-58d7-8934-44ad5fce2101",
+      "name": "API Dependency Report",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        500
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/intelligence/correlate' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 65000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ target: $json.target, run_missing_scans: true }) }}"
+      },
+      "id": "ff7e48fd-4e33-5d6b-8a32-ae9bd6c102e7",
+      "name": "API M13 Correlate",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        600
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/investigations?limit=10&offset=0' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        }
+      },
+      "id": "b7cfc415-1614-5758-8b3e-a8bbb9936bdd",
+      "name": "API M13 List Investigations",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        700
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/investigations/' + encodeURIComponent($json.path_param) + '/report' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        }
+      },
+      "id": "59764752-7879-5f7e-bbec-af5831259f61",
+      "name": "API M13 Investigation Report",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        800
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/monitoring/assets?limit=15&offset=0' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        }
+      },
+      "id": "d4b7a191-55be-58ff-a3b5-d96ebcbd5879",
+      "name": "API M14 List Assets",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        900
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/monitoring/assets' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ target: $json.target }) }}"
+      },
+      "id": "4612debc-571e-5705-a478-2de4c1080f97",
+      "name": "API M14 Add Asset",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        1000
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/monitoring/assets/' + encodeURIComponent($json.path_param) + '/scan' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 65000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={}"
+      },
+      "id": "4a34a201-73ce-532f-ad15-1f50c936bad8",
+      "name": "API M14 Scan Asset",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        1100
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/monitoring/alerts?limit=10&offset=0' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        }
+      },
+      "id": "fbe4d90d-fa08-52e7-9349-6dced4fc6f9b",
+      "name": "API M14 List Alerts",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        1200
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/monitoring/alerts/' + encodeURIComponent($json.path_param) + '/acknowledge' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={}"
+      },
+      "id": "3d55a266-47af-5923-b468-5e7b361693fa",
+      "name": "API M14 Ack Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        1250
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/monitoring/hunt' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 65000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-DELTA-Telegram-User-Id",
+              "value": "={{ String($('Authorize & Route Telegram Command').item.json.telegram_user_id || '') }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={}"
+      },
+      "id": "aca5e767-a88d-5bcc-8fd6-7abbb17fb6f4",
+      "name": "API M14 Run Hunt",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -180,
+        1300
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// Unified formatter + Telegram 3900-char safe splitter covering M1-M14 responses without exposing secrets.\nconst req = $('Authorize & Route Telegram Command').item.json;\nconst res = $json ?? {};\nconst action = req.action;\nlet body = '';\n\nif (action === 'local_unauthorized') {\n  body = 'Access denied: your Telegram ID is not authorized for this DELTA deployment.';\n} else if (action === 'local_config_error') {\n  body = 'DELTA service configuration error: hosted DELTA_API_BASE_URL is missing or set to a local-only address.';\n} else if (action === 'local_id') {\n  body = `Your Telegram User ID: ${String(req.telegram_user_id)}\\nChat ID: ${String(req.chat_id)}`;\n} else if (action === 'local_help') {\n  body = [\n    'DELTA Cybersecurity Intelligence Platform (Always-Online)',\n    '',\n    'Send any URL, domain, or IP directly, or use commands:',\n    '/scan <target> | /url | /domain | /ip — Threat scan (M1-M4)',\n    '/history [page] | /report [daily|weekly|scan_id] — History & reports (M3, M6)',\n    '/intel <domain_or_ip> | /discover <domain> — Recon, DNS, TLS, RDAP, CT (M8-M9)',\n    '/cve <CVE-ID> | /vulns <target> | /vulnreport <id> — Vulnerability Intel (M10)',\n    '/repo <owner/repo> | /repo_status <id> | /repo_report <id> — Repo Scanner (M11)',\n    '/deps <owner/repo> | /deps_report <id> | /supplychain <repo> — Deps & Secrets (M12)',\n    '/investigate <target> | /investigations | /investigation_report <id> — Cases (M13)',\n    '/monitor_list | /monitor_add <target> | /monitor_scan <id> | /monitor_alerts | /monitor_ack <id> | /hunt — Monitoring (M14)',\n    '/overview | /status | /id | /help',\n  ].join('\\n');\n} else if (action === 'local_usage') {\n  body = 'Unrecognized command or missing target. Send a URL/domain/IP or /help to list supported commands.';\n} else if (action === 'api_overview') {\n  const dist = res.risk_distribution ?? {};\n  body = [\n    `DELTA SOC Overview (Total Scans: ${res.total_scans ?? 0})`,\n    `Critical: ${dist.CRITICAL ?? 0} | High: ${dist.HIGH ?? 0} | Medium: ${dist.MEDIUM ?? 0} | Low: ${dist.LOW ?? 0} | Unknown: ${dist.UNKNOWN ?? 0}`,\n    `Service: ${res.service_status?.status ?? 'unknown'} | DB: ${res.service_status?.database ?? 'unknown'}`,\n  ].join('\\n');\n} else if (action === 'api_status') {\n  const providers = Array.isArray(res.providers) ? res.providers : [];\n  const pLines = providers.map((p) => `- ${p.provider_name}: ${p.operational_state ?? (p.available ? 'available' : 'unavailable')}`);\n  body = [\n    `DELTA Service Status: ${String(res.status ?? 'unknown').toUpperCase()}`,\n    `Database: ${String(res.database ?? 'unknown')} | Cache: ${String(res.cache?.status ?? 'unknown')}`,\n    ...pLines,\n  ].join('\\n');\n} else if (action === 'api_scan') {\n  const prov = Array.isArray(res.provider_results) ? res.provider_results : [];\n  const pStr = prov.map((p) => `${p.provider_name}:${p.provider_status}`).join(', ') || 'unavailable';\n  body = [\n    `DELTA Threat Scan (${String(res.target_type ?? '').toUpperCase()})`,\n    `Target: ${res.target ?? req.target}`,\n    `Risk: ${res.risk_category ?? 'UNKNOWN'} (${res.risk_score ?? 'N/A'}/100) | Confidence: ${res.confidence ?? 'LOW'}`,\n    `Scan ID: ${res.scan_id ?? 'N/A'} | Status: ${res.scan_status ?? 'unknown'}`,\n    `Providers: ${pStr}`,\n    'Note: Unavailable provider intelligence is never treated as safe.',\n  ].join('\\n');\n} else if (action === 'api_history') {\n  const items = Array.isArray(res.items) ? res.items : [];\n  const lines = items.slice(0, 10).map((it) => `- ${it.target} [${it.risk_category}] (${String(it.id).slice(0, 8)}...)`);\n  body = [`Scan History (${items.length} shown of ${res.total ?? items.length})`, ...(lines.length ? lines : ['No scans recorded.'])].join('\\n');\n} else if (action === 'api_report_summary') {\n  const flagged = Array.isArray(res.top_flagged_targets) ? res.top_flagged_targets.slice(0, 5) : [];\n  body = [\n    `DELTA ${String(res.period ?? 'daily').toUpperCase()} Security Summary`,\n    `Scans: ${res.total_scans ?? 0} | High/Critical: ${res.high_or_critical_count ?? 0} | Failed/Partial: ${res.unavailable_or_failed_count ?? 0}`,\n    `Summary: ${res.explanation ?? 'N/A'}`,\n    flagged.length ? `Top Flagged: ${flagged.map((f) => `${f.target}(${f.risk_category})`).join(', ')}` : 'Top Flagged: None',\n  ].join('\\n');\n} else if (action === 'api_report_id') {\n  body = [\n    `DELTA Scan Report: ${res.target ?? 'N/A'}`,\n    `Risk: ${res.risk_category ?? 'UNKNOWN'} (${res.risk_score ?? 'N/A'}/100) | Confidence: ${res.confidence ?? 'N/A'}`,\n    `Scan ID: ${res.scan_id ?? req.path_param}`,\n    `Explanation: ${res.explanation ?? 'No summary available.'}`,\n  ].join('\\n');\n} else if (action === 'api_intel') {\n  const dns = res.dns_records ?? {};\n  const ips = Array.isArray(res.ip_intelligence) ? res.ip_intelligence : [];\n  const tls = res.tls_certificate ?? null;\n  body = [\n    `DELTA Domain & IP Intelligence (${res.normalized_target ?? req.target})`,\n    `Status: ${res.scan_status ?? 'unknown'} | Scan ID: ${res.scan_id ?? 'N/A'}`,\n    `A Records: ${(dns.A || []).slice(0, 4).join(', ') || 'None'} | MX: ${(dns.MX || []).slice(0, 2).join(', ') || 'None'}`,\n    `Resolved IPs: ${ips.map((i) => `${i.ip_address}(AS${i.asn ?? '?'})`).slice(0, 4).join(', ') || 'None'}`,\n    `Registrar: ${res.rdap?.registrar ?? 'Unavailable'} | TLS Issuer: ${tls?.issuer_cn ?? 'Unavailable'}`,\n    'Unavailable intelligence does not imply target safety.',\n  ].join('\\n');\n} else if (action === 'api_discovery') {\n  const subs = Array.isArray(res.subdomains) ? res.subdomains : [];\n  body = [\n    `DELTA Discovery (${res.root_domain ?? req.target})`,\n    `Status: ${res.discovery_status ?? 'unknown'} | ID: ${res.discovery_id ?? 'N/A'}`,\n    `Subdomains: ${subs.length} | URLs: ${(res.urls || []).length} | Endpoints: ${(res.endpoints || []).length}`,\n    subs.length ? `Sample Subdomains: ${subs.slice(0, 8).map((s) => s.hostname).join(', ')}` : 'No subdomains observed.',\n  ].join('\\n');\n} else if (action === 'api_cve') {\n  const c = res.cve ?? {};\n  body = res.found\n    ? [\n        `CVE: ${res.cve_id}`,\n        `Official CVSS: ${c.cvss?.score ?? 'N/A'} (${c.cvss?.severity ?? 'UNKNOWN'}) | EPSS: ${c.epss?.epss_score ?? 'N/A'} | CISA KEV: ${c.kev?.listed ? 'YES' : 'No'}`,\n        `Description: ${String(c.description ?? 'Unavailable').slice(0, 600)}`,\n      ].join('\\n')\n    : `CVE ${req.path_param} was not found across configured providers.`;\n} else if (action === 'api_vulns' || action === 'api_vulnreport') {\n  const findings = Array.isArray(res.findings) ? res.findings : [];\n  body = [\n    `DELTA Vulnerability Assessment (${res.target ?? req.path_param})`,\n    `Status: ${res.assessment_status ?? 'unknown'} | ID: ${res.assessment_id ?? 'N/A'} | Findings: ${findings.length}`,\n    ...findings.slice(0, 6).map((f) => `- ${f.cve?.cve_id}: Priority ${f.priority?.delta_priority_score ?? 0}/100 (${f.match_confidence}) KEV=${Boolean(f.cve?.kev?.listed)}`),\n  ].join('\\n');\n} else if (action === 'api_repo' || action === 'api_repo_status' || action === 'api_repo_report') {\n  body = [\n    `DELTA Repository Security (${res.full_name ?? req.target})`,\n    `Scan ID: ${res.scan_id ?? req.path_param} | Status: ${res.scan_status ?? 'unknown'}`,\n    `Findings: ${res.finding_count ?? (res.findings || []).length ?? 0} | Masked Secrets: ${res.secret_count ?? (res.secrets || []).length ?? 0} | Deps: ${res.dependency_count ?? (res.dependencies || []).length ?? 0}`,\n    `Risk: ${res.risk_summary?.risk_category ?? 'UNKNOWN'} (${res.risk_summary?.risk_score ?? 'N/A'}/100)`,\n  ].join('\\n');\n} else if (action === 'api_deps' || action === 'api_deps_report') {\n  const risk = res.risk_summary ?? {};\n  body = [\n    `DELTA Dependency & Secret Intelligence (${res.full_name ?? req.target})`,\n    `Scan ID: ${res.scan_id ?? req.path_param} | Status: ${res.scan_status ?? 'unknown'}`,\n    `Overall Risk: ${risk.overall_risk_category ?? 'UNKNOWN'} (${risk.overall_risk_score ?? 'N/A'}/100)`,\n    `Direct/Transitive: ${res.graph_stats?.direct_count ?? 0}/${res.graph_stats?.transitive_count ?? 0} | Vulns: ${(res.vulnerabilities || []).length} | Masked Secrets: ${(res.secrets || []).length}`,\n  ].join('\\n');\n} else if (action === 'api_investigate' || action === 'api_investigation_report') {\n  const inv = res.investigation ?? {};\n  const risk = res.risk_assessment ?? {};\n  body = [\n    `DELTA Investigation: ${inv.title ?? inv.investigation_id ?? req.path_param}`,\n    `ID: ${inv.investigation_id ?? 'N/A'} | Status: ${inv.status ?? 'unknown'} | Priority: ${inv.priority ?? 'MEDIUM'}`,\n    `Unified Risk: ${risk.risk_category ?? 'UNKNOWN'} (${risk.risk_score ?? 'N/A'}/100) | Entities: ${(res.entities || []).length} | Relationships: ${(res.relationships || []).length}`,\n  ].join('\\n');\n} else if (action === 'api_investigations') {\n  const items = Array.isArray(res.items) ? res.items : [];\n  body = [`Investigations (${items.length} of ${res.total ?? items.length})`, ...items.slice(0, 8).map((i) => `- ${i.title} [${i.status}/${i.priority}] (${i.investigation_id})`)].join('\\n');\n} else if (action === 'api_monitor_list' || action === 'api_monitor_add') {\n  const items = Array.isArray(res.items) ? res.items : (res.asset_id ? [res] : []);\n  body = [`Monitored Assets (${res.total ?? items.length})`, ...items.slice(0, 8).map((a) => `- ${a.display_name ?? a.target} [${a.monitoring_status}] (${a.asset_id})`)].join('\\n');\n} else if (action === 'api_monitor_alerts') {\n  const items = Array.isArray(res.items) ? res.items : [];\n  body = [`Monitoring Alerts (${items.length} of ${res.total ?? items.length})`, ...items.slice(0, 8).map((a) => `- [${a.severity}] ${a.title} (${a.status})`)].join('\\n');\n} else if (action === 'api_monitor_ack') {\n  body = `Alert ${res.alert_id ?? req.path_param} status: ${res.status ?? 'acknowledged'}`;\n} else if (action === 'api_monitor_scan' || action === 'api_hunt') {\n  body = `DELTA Monitoring Action Completed\\nCorrelation ID: ${req.correlation_id}\\nStatus: ${res.outcome ?? res.status ?? 'completed'}`;\n} else {\n  body = `DELTA operation completed (${action}). Correlation ID: ${req.correlation_id}`;\n}\n\n// Scrub any accidental sensitive token literals and split cleanly under Telegram 4096-char cap\nconst sanitized = String(body)\n  .replace(/(?:Bearer|X-API-Key|x-delta-secret|token|password|secret)\\s*[:=]\\s*\\S+/gi, '[REDACTED]')\n  .replace(/\\b(?:ghp|gho|AKIA)[A-Za-z0-9_-]{12,}/g, '[REDACTED]');\n\nconst maxLen = 3900;\nconst chunks = [];\nfor (let i = 0; i < sanitized.length; i += maxLen) {\n  chunks.push(sanitized.slice(i, i + maxLen));\n}\nif (chunks.length === 0) chunks.push('DELTA processed your request.');\n\nreturn chunks.map((text, idx) => ({\n  json: {\n    chat_id: req.chat_id,\n    text: chunks.length > 1 ? `[Part ${idx + 1}/${chunks.length}]\\n${text}` : text,\n    correlation_id: req.correlation_id,\n  },\n}));\n"
+      },
+      "id": "6baec9b9-f7a3-5494-a6d1-f2018be73b90",
+      "name": "Format Unified Telegram Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        -400
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ String($json.chat_id) }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "7e4e83fb-e68a-563f-97a4-13fa0f035000",
+      "name": "Send Telegram Reply",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        500,
+        -400
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA Telegram Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "*/5 * * * *"
+            }
+          ]
+        }
+      },
+      "id": "fd0c036f-4af4-57bf-88db-c30ced5c9258",
+      "name": "M5 API Health Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -2400,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/health' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        }
+      },
+      "id": "c26bbbd2-f508-570e-a3e5-315f7bba1853",
+      "name": "Check API Health",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -2120,
+        500
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/status' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        }
+      },
+      "id": "0a85566a-adfe-5b8e-8d3c-4c58438b8708",
+      "name": "Check API Status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -1860,
+        500
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const healthOk = $json && ($json.status === 'ok' || $json.status === 'degraded');\nconst dbOk = $json?.database === 'available';\nconst healthy = Boolean(healthOk && dbOk);\nreturn [{ json: { healthy, status: String($json?.status ?? 'unavailable'), database: String($json?.database ?? 'unknown'), checked_at: new Date().toISOString(), severity: healthy ? 'INFO' : 'CRITICAL', event_type: 'api_health_check', target: 'delta-backend', summary: `API=${$json?.status ?? 'unreachable'} DB=${$json?.database ?? 'unknown'}` } }];\n"
+      },
+      "id": "82557a2e-0445-5acc-b391-72f65a444c33",
+      "name": "Validate API Health Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1600,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "d6169202-1865-553d-b129-b7c4a63f8a59",
+              "leftValue": "={{ $json.healthy }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "d3d24544-4c6e-532f-8a1c-08e004caf40e",
+      "name": "Is API Healthy?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -1340,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: { ok: true, status: $json.status, checked_at: $json.checked_at } }];"
+      },
+      "id": "a03478cd-465c-5a04-916e-3f2a3e2c9ef8",
+      "name": "Record API Health Success",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1080,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $vars?.DELTA_ADMIN_TELEGRAM_CHAT_ID || $env?.DELTA_ADMIN_TELEGRAM_CHAT_ID || $env?.TELEGRAM_ADMIN_CHAT_ID || 'REPLACE_WITH_ADMIN_TELEGRAM_CHAT_ID' }}",
+        "text": "={{ 'DELTA API HEALTH ALERT\\nStatus: ' + $json.status + '\\nDatabase: ' + $json.database + '\\nTime: ' + $json.checked_at }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "894bc626-d847-59fa-971e-1898ce8df695",
+      "name": "Notify Admin (API Health Alert)",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        -1080,
+        580
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA Telegram Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * *"
+            }
+          ]
+        }
+      },
+      "id": "85c64c10-a30c-5647-813e-3f90edc56087",
+      "name": "M6 Scheduled Report Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -2400,
+        820
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const _readCfg = (k, d = '') => {\n  try { if (typeof $vars !== 'undefined' && $vars && $vars[k] !== undefined && $vars[k] !== null && String($vars[k]).trim() !== '') return String($vars[k]); } catch (_) {}\n  try { if (typeof $env !== 'undefined' && $env && $env[k] !== undefined && $env[k] !== null && String($env[k]).trim() !== '') return String($env[k]); } catch (_) {}\n  return d;\n};\nconst rawPeriod = String(_readCfg('DELTA_REPORT_PERIOD', 'daily')).trim().toLowerCase();\nconst apiPeriod = rawPeriod === 'daily' ? 'daily' : 'weekly';\nconst now = new Date();\nlet startDate = null;\nlet endDate = null;\nif (rawPeriod === 'monthly') { endDate = now.toISOString(); startDate = new Date(now.getTime() - 30 * 86400 * 1000).toISOString(); }\nreturn [{ json: { period: apiPeriod, requested_period: rawPeriod, start_date: startDate, end_date: endDate, date_key: now.toISOString().slice(0, 10) } }];\n"
+      },
+      "id": "20ceb243-3c85-5c59-b847-2d96ad8f66b8",
+      "name": "Build Report Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -2120,
+        820
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/reports/summary?period=' + encodeURIComponent($json.period) + ($json.start_date ? '&start_date=' + encodeURIComponent($json.start_date) : '') + ($json.end_date ? '&end_date=' + encodeURIComponent($json.end_date) : '') }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        }
+      },
+      "id": "deaf1360-ed05-531a-b3d5-9809f3959e18",
+      "name": "Fetch DELTA Summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -1860,
+        820
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/monitoring/dashboard/summary' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        }
+      },
+      "id": "aed7372d-0104-57c9-8a8a-7d160021a062",
+      "name": "Fetch Scheduled Monitoring Summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -1600,
+        740
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const sum = $('Fetch DELTA Summary').item.json ?? {};\nconst mon = $json ?? {};\nconst req = $('Build Report Request').item.json;\nconst staticData = $getWorkflowStaticData('global');\nconst reportKey = `${req.requested_period}:${req.date_key}`;\nconst alreadySent = staticData.lastScheduledReportKey === reportKey;\nconst msg = [\n  `DELTA Scheduled Report (${String(sum.period ?? req.requested_period).toUpperCase()})`,\n  `Scans: ${sum.total_scans ?? 0} | High/Critical: ${sum.high_or_critical_count ?? 0} | Failed/Partial: ${sum.unavailable_or_failed_count ?? 0}`,\n  `Monitoring Assets: ${mon.active_assets ?? 0} | Open Alerts: ${mon.open_alerts ?? 0} (Critical: ${mon.critical_alerts ?? 0})`,\n  `Summary: ${String(sum.explanation ?? 'Generated cleanly.')}`,\n].join('\\n').slice(0, 3800);\nreturn [{ json: { send_report: !alreadySent, report_key: reportKey, telegram_text: msg } }];\n"
+      },
+      "id": "fb9a88a5-cfcf-5490-aefd-7747740c0cb6",
+      "name": "Validate and Format Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1340,
+        740
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "4463a58b-69fc-5677-bc48-6fc62e593575",
+              "leftValue": "={{ $json.send_report }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "25ab2006-8e17-5729-bb6d-4027553e19c2",
+      "name": "Should Send Scheduled Report?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -1080,
+        740
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $vars?.DELTA_ADMIN_TELEGRAM_CHAT_ID || $env?.DELTA_ADMIN_TELEGRAM_CHAT_ID || $env?.TELEGRAM_ADMIN_CHAT_ID || 'REPLACE_WITH_ADMIN_TELEGRAM_CHAT_ID' }}",
+        "text": "={{ $json.telegram_text }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "d312d0db-b08d-558a-a162-377ab39accd3",
+      "name": "Notify Admin (Scheduled Report)",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        -820,
+        680
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA Telegram Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const staticData = $getWorkflowStaticData('global');\nstaticData.lastScheduledReportKey = $('Validate and Format Report').item.json.report_key;\nreturn [{ json: { sent: true, report_key: staticData.lastScheduledReportKey } }];\n"
+      },
+      "id": "3e1aa8af-0d4f-50b3-af73-0bfb27f8bbee",
+      "name": "Record Scheduled Report Sent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -560,
+        680
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: { skipped: true, report_key: $json.report_key } }];"
+      },
+      "id": "ea12a880-94d0-5e8f-97ef-0d2c372755f9",
+      "name": "Skip Duplicate Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -820,
+        860
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: { message: String($json.message ?? 'Scheduled report retrieval failed'), status_code: $json.statusCode ?? 502, correlation_id: 'sched-report-' + Date.now() } }];\n"
+      },
+      "id": "cdaffec2-b85c-51db-92b0-7543cc74687d",
+      "name": "Handle Scheduled Report Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1600,
+        960
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 * * * *"
+            }
+          ]
+        }
+      },
+      "id": "25c84f83-a4d1-5db6-9b47-9ace985d8598",
+      "name": "M14 Scheduled Monitoring Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -2400,
+        1180
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/monitoring/scheduler/run' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 65000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={}"
+      },
+      "id": "e9502898-5806-5df6-9dc1-1331497d8e37",
+      "name": "Run M14 Due Scheduler",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -2120,
+        1180
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const res = $json ?? {};\nconst dueCount = Number(res.processed_assets ?? res.due_assets ?? 0);\nconst alertCount = Number(res.alerts_created ?? 0);\nconst critCount = Number(res.critical_alerts ?? 0);\nconst hasAlerts = alertCount > 0 || critCount > 0;\nreturn [{ json: { has_alerts: hasAlerts, event_type: 'monitoring_execution_completed', target: 'due-scheduler', severity: critCount > 0 ? 'CRITICAL' : (alertCount > 0 ? 'HIGH' : 'INFO'), confidence: 'HIGH', kev_listed: false, summary: `Processed ${dueCount} assets; created ${alertCount} alerts (${critCount} critical).`, correlation_id: 'm14-sched-' + Date.now(), occurred_at: new Date().toISOString() } }];\n"
+      },
+      "id": "d36cca70-c959-5997-9d5b-f8a2067f16bc",
+      "name": "Evaluate M14 Scheduler Alerts",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1860,
+        1180
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "4d50b53c-505d-5553-a3de-16dd70ce405c",
+              "leftValue": "={{ $json.has_alerts }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "6b2abaf1-e00c-5fbf-9f51-2b6043531f6f",
+      "name": "Has Scheduler Alerts?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -1600,
+        1180
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: { ok: true, idle: true, summary: $json.summary } }];"
+      },
+      "id": "3330c2e4-e898-5816-a15c-057717dee54b",
+      "name": "Record Scheduler Idle Cycle",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1340,
+        1280
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "delta/scan-event",
+        "responseMode": "responseNode",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "id": "3447f8e3-57e8-5992-8fcb-354bd92b39f4",
+      "name": "Webhook Trigger (M1-M3 Scan)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -2400,
+        1520
+      ],
+      "webhookId": "delta-master-delta-scan-event",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA Webhook Header Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "delta/provider-event",
+        "responseMode": "responseNode",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "id": "9b9c8a90-b702-5690-8728-3c4676368f7b",
+      "name": "Webhook Trigger (M4 Provider)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -2400,
+        1660
+      ],
+      "webhookId": "delta-master-delta-provider-event",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA Webhook Header Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "delta/security-event",
+        "responseMode": "responseNode",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "id": "5d50a95b-bc40-5020-8d54-ce2b46be54f9",
+      "name": "Receive DELTA Security Event",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -2400,
+        1800
+      ],
+      "webhookId": "delta-master-delta-security-event",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA Webhook Header Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "delta/domain-intel-event",
+        "responseMode": "responseNode",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "id": "ec498285-f40e-5e31-9bb9-9760aa1c8f07",
+      "name": "Webhook Trigger (M8 Domain Intel)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -2400,
+        1940
+      ],
+      "webhookId": "delta-master-delta-domain-intel-event",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA Webhook Header Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "delta/discovery-event",
+        "responseMode": "responseNode",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "id": "b87a765f-1cb5-5892-be56-c8cb56a88164",
+      "name": "Webhook Trigger (M9 Discovery)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -2400,
+        2080
+      ],
+      "webhookId": "delta-master-delta-discovery-event",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA Webhook Header Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "delta/vulnerability-event",
+        "responseMode": "responseNode",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "id": "e9e1d2f0-913c-5cc7-89c9-67fcbd506b36",
+      "name": "Webhook Trigger (M10 Vulns)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -2400,
+        2220
+      ],
+      "webhookId": "delta-master-delta-vulnerability-event",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA Webhook Header Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "delta/repo-scan-event",
+        "responseMode": "responseNode",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "id": "6e568cd1-ac09-59d1-b407-01403e92212c",
+      "name": "Webhook Trigger (M11 Repo)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -2400,
+        2360
+      ],
+      "webhookId": "delta-master-delta-repo-scan-event",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA Webhook Header Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "delta/dependency-event",
+        "responseMode": "responseNode",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "id": "1a55f3bc-26be-5038-8fa6-5a5e60159443",
+      "name": "Webhook Trigger (M12 Deps)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -2400,
+        2500
+      ],
+      "webhookId": "delta-master-delta-dependency-event",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA Webhook Header Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "delta/investigation-event",
+        "responseMode": "responseNode",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "id": "f0156756-7b75-51d0-a660-c8183f74cbe6",
+      "name": "Webhook Trigger (M13 Investigation)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -2400,
+        2640
+      ],
+      "webhookId": "delta-master-delta-investigation-event",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA Webhook Header Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "delta/monitoring-event",
+        "responseMode": "responseNode",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "id": "28aa0fd1-5075-5a9d-a059-2ed8eee65db7",
+      "name": "Monitoring Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -2400,
+        2780
+      ],
+      "webhookId": "delta-master-delta-monitoring-event",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA Webhook Header Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// Unified validator, deduplicator, spike detector, and loop-safe router for M1-M14 backend webhook events.\nconst b = $json.body ?? $json;\nconst eventType = String(b.event_type ?? 'unknown_event').trim();\nconst corrId = String(b.correlation_id ?? b.scan_id ?? b.discovery_id ?? b.assessment_id ?? b.investigation_id ?? b.job_id ?? `evt-${Date.now()}`).slice(0, 128);\nconst occurredAt = String(b.occurred_at ?? b.completed_at ?? new Date().toISOString()).slice(0, 64);\n\nconst allowedEvents = new Set([\n  'scan_completed', 'quota_warning', 'quota_exhausted', 'provider_rate_limited',\n  'provider_unavailable', 'provider_recovered', 'auth_failure', 'rate_limit_exceeded',\n  'ssrf_blocked', 'domain_intel_completed', 'discovery_scan_completed',\n  'vulnerability_assessment_completed', 'repo_scan_completed', 'dependency_scan_completed',\n  'investigation_updated', 'monitoring_execution_completed', 'asset_change_detected',\n  'threat_detection_triggered', 'monitoring_alert_created'\n]);\n\nconst valid = allowedEvents.has(eventType) && !Number.isNaN(Date.parse(occurredAt));\n\nconst staticData = $getWorkflowStaticData('global');\nif (!Array.isArray(staticData.seenInboundEvents)) staticData.seenInboundEvents = [];\nconst dedupKey = `${eventType}:${corrId}`;\nconst duplicateSuppressed = valid && staticData.seenInboundEvents.includes(dedupKey);\nif (valid && !duplicateSuppressed) {\n  staticData.seenInboundEvents.push(dedupKey);\n  if (staticData.seenInboundEvents.length > 500) {\n    staticData.seenInboundEvents = staticData.seenInboundEvents.slice(-500);\n  }\n}\n\n// Track M7 security threshold spikes cleanly\nlet securitySpike = false;\nif (eventType === 'auth_failure' || eventType === 'rate_limit_exceeded') {\n  if (!staticData.secCounters || typeof staticData.secCounters !== 'object') staticData.secCounters = {};\n  const bucketKey = `${eventType}:${Math.floor(Date.now() / 300000)}`;\n  staticData.secCounters[bucketKey] = Number(staticData.secCounters[bucketKey] ?? 0) + 1;\n  if (staticData.secCounters[bucketKey] >= 3) securitySpike = true;\n}\n\n// Prevent M11/M12/M13 self-trigger feedback loops by routing completion events to read-only GET enrichment only\nlet enrichKind = 'none';\nlet resourceId = '';\nif (eventType === 'repo_scan_completed' && b.scan_id) {\n  enrichKind = 'm11'; resourceId = String(b.scan_id).trim();\n} else if (eventType === 'dependency_scan_completed' && b.scan_id) {\n  enrichKind = 'm12'; resourceId = String(b.scan_id).trim();\n} else if (eventType === 'investigation_updated' && b.investigation_id) {\n  enrichKind = 'm13'; resourceId = String(b.investigation_id).trim();\n} else if (b.asset_id && eventType.startsWith('monitoring_')) {\n  enrichKind = 'm14'; resourceId = String(b.asset_id).trim();\n}\n\nconst kevListed = Boolean(b.kev_listed || Number(b.kev_count ?? 0) > 0);\nconst riskCat = String(b.risk_category ?? b.overall_risk_category ?? '').toUpperCase();\nlet severity = String(b.severity ?? '').toUpperCase();\nif (!['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO'].includes(severity)) {\n  if (riskCat === 'CRITICAL' || kevListed || Number(b.secret_count ?? 0) > 0 || eventType === 'quota_exhausted' || eventType === 'provider_unavailable' || eventType === 'ssrf_blocked') {\n    severity = 'CRITICAL';\n  } else if (riskCat === 'HIGH' || securitySpike || eventType === 'provider_rate_limited' || eventType === 'threat_detection_triggered') {\n    severity = 'HIGH';\n  } else if (riskCat === 'MEDIUM' || eventType === 'quota_warning' || eventType === 'asset_change_detected') {\n    severity = 'MEDIUM';\n  } else {\n    severity = 'INFO';\n  }\n}\n\nconst providerFailed = ['partial', 'failed', 'error'].includes(String(b.scan_status ?? '').toLowerCase());\n\nreturn [{\n  json: {\n    valid: valid && !duplicateSuppressed,\n    raw_valid: valid,\n    duplicate_suppressed: duplicateSuppressed,\n    event_type: eventType,\n    target: String(b.target ?? b.repository ?? b.full_name ?? b.root_domain ?? b.asset_id ?? 'N/A').slice(0, 200),\n    severity,\n    confidence: String(b.confidence ?? 'MEDIUM').toUpperCase(),\n    kev_listed: kevListed,\n    unavailable_is_not_safe: providerFailed,\n    security_spike: securitySpike,\n    enrich_kind: enrichKind,\n    resource_id: resourceId,\n    alert_id: String(b.alert_id ?? '').trim().slice(0, 64),\n    investigation_id: String(b.investigation_id ?? '').trim().slice(0, 64),\n    correlation_id: corrId,\n    occurred_at: occurredAt,\n    summary: String(b.diagnostic_message ?? b.summary ?? `${eventType} on ${b.target ?? b.repository ?? 'asset'}`).slice(0, 350),\n  }\n}];\n"
+      },
+      "id": "d0007d30-a285-5159-8105-ce6d90c47cea",
+      "name": "Validate & Normalize Inbound Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -2040,
+        2100
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "6da17390-a48a-5bae-a444-5990472663ee",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "eb8d4d8f-a862-59fb-90ba-f89f98027ae3",
+      "name": "Is Inbound Event Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -1780,
+        2100
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, duplicate_suppressed: $json.duplicate_suppressed, correlation_id: $json.correlation_id } }}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "ca919499-a33b-5d0e-a4e0-bce7fbbcd78f",
+      "name": "Reject Invalid Event Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -1520,
+        2360
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.enrich_kind }}",
+                    "rightValue": "m11",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "m11"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.enrich_kind }}",
+                    "rightValue": "m12",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "m12"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.enrich_kind }}",
+                    "rightValue": "m13",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "m13"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.enrich_kind }}",
+                    "rightValue": "m14",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "m14"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "10f3d198-f33d-5507-af83-dd6c98e7aa90",
+      "name": "Switch Enrichment Type",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        -1520,
+        2000
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/repos/scans/' + encodeURIComponent($json.resource_id) + '/status' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        }
+      },
+      "id": "c8fc6c6e-9133-5609-81e7-96764a3d2d1f",
+      "name": "Fetch M11 Repo Status GET",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -1220,
+        1800
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/dependencies/scans/' + encodeURIComponent($json.resource_id) + '/report' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        }
+      },
+      "id": "2ef560f8-7570-5bd0-8c26-372a235f739a",
+      "name": "Fetch M12 Deps Report GET",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -1220,
+        1940
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/investigations/' + encodeURIComponent($json.resource_id) + '/report' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        }
+      },
+      "id": "2be2a8e1-e8a4-5f49-bca4-f3884c1eba16",
+      "name": "Fetch M13 Investigation GET",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -1220,
+        2080
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/monitoring/assets/' + encodeURIComponent($json.resource_id) }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        }
+      },
+      "id": "66ec412f-b860-507a-bb23-963ec31b6920",
+      "name": "Fetch M14 Asset GET",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -1220,
+        2220
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// Unified Central Alert Engine: confidence/KEV separation, MEDIUM cooldown, and M13 escalation check.\nconst evt = $('Validate & Normalize Inbound Event').item?.json ?? $json;\nconst enriched = $json ?? {};\nconst sev = String(evt.severity ?? 'INFO').toUpperCase();\nconst conf = String(evt.confidence ?? 'MEDIUM').toUpperCase();\nconst kevListed = Boolean(evt.kev_listed || (Array.isArray(enriched.vulnerabilities) && enriched.vulnerabilities.some((v) => v && v.kev_listed)));\nconst confirmedCritical = sev === 'CRITICAL' && conf !== 'INSUFFICIENT';\n\nconst staticData = $getWorkflowStaticData('global');\nif (!staticData.alertCooldown || typeof staticData.alertCooldown !== 'object') staticData.alertCooldown = {};\nconst dedupKey = `${sev}:${evt.event_type ?? 'alert'}:${evt.target ?? evt.correlation_id}`;\nconst nowMs = Date.now();\nconst lastSent = Number(staticData.alertCooldown[dedupKey] ?? 0);\nconst suppressedMedium = sev === 'MEDIUM' && lastSent > 0 && (nowMs - lastSent) < 1800000;\n\nlet route = 'low_or_suppressed';\nif (sev === 'CRITICAL' || kevListed) route = 'critical_escalate';\nelse if (sev === 'HIGH' || (sev === 'MEDIUM' && !suppressedMedium)) route = 'high_or_medium';\n\nif (route !== 'low_or_suppressed') {\n  staticData.alertCooldown[dedupKey] = nowMs;\n}\n\nconst text = [\n  `DELTA ${sev} SECURITY ALERT`,\n  `Event: ${evt.event_type ?? 'monitoring_alert'}`,\n  `Target: ${evt.target ?? 'N/A'}`,\n  `Confidence: ${conf} | KEV: ${String(kevListed)}${evt.unavailable_is_not_safe ? ' | Partial/Unavailable (Not Safe)' : ''}`,\n  `Summary: ${String(evt.summary ?? '').slice(0, 320)}`,\n  `Correlation ID: ${evt.correlation_id ?? 'N/A'} | Time: ${evt.occurred_at ?? new Date(nowMs).toISOString()}`,\n].join('\\n').slice(0, 3800);\n\nreturn [{\n  json: {\n    route,\n    severity: sev,\n    confidence: conf,\n    kev_listed: kevListed,\n    confirmed_critical: confirmedCritical,\n    should_escalate_m13: Boolean(evt.alert_id && !evt.investigation_id && route === 'critical_escalate'),\n    alert_id: String(evt.alert_id ?? ''),\n    correlation_id: String(evt.correlation_id ?? `alrt-${nowMs}`),\n    telegram_text: text,\n  }\n}];\n"
+      },
+      "id": "4a2f0a55-ff45-54ac-8ec5-e21aa8891691",
+      "name": "Evaluate Central Alert Policy",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -920,
+        2000
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "critical_escalate",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "critical_escalate"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "high_or_medium",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "high_or_medium"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "4244d574-3b6b-563e-acca-c00b2bb5fcab",
+      "name": "Route Alert Severity",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        -640,
+        2000
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "21969b49-8c97-5a3a-873c-62b746bf63e2",
+              "leftValue": "={{ $json.should_escalate_m13 }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "bb3b5e6a-f866-577b-a0d8-c866f0743b68",
+      "name": "Should Escalate to M13?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -360,
+        1860
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($vars?.DELTA_API_BASE_URL || $env?.DELTA_API_BASE_URL || '').replace(/\\/+$/, '') + '/monitoring/alerts/' + encodeURIComponent($json.alert_id) + '/investigate' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 45000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={}"
+      },
+      "id": "5bd95984-33a9-5e00-8081-366a12781287",
+      "name": "Escalate Alert to M13 Investigation",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -80,
+        1780
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA API Key Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $vars?.DELTA_ADMIN_TELEGRAM_CHAT_ID || $env?.DELTA_ADMIN_TELEGRAM_CHAT_ID || $env?.TELEGRAM_ADMIN_CHAT_ID || 'REPLACE_WITH_ADMIN_TELEGRAM_CHAT_ID' }}",
+        "text": "={{ $('Evaluate Central Alert Policy').item.json.telegram_text }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "e1ce0b10-7758-5d08-b527-954d1a481fd6",
+      "name": "Notify DELTA Admin",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        220,
+        1980
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA Telegram Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: { ok: true, suppressed_or_info: true, correlation_id: $json.correlation_id } }];"
+      },
+      "id": "3020caab-d415-5a05-bc9c-65cce3ed6281",
+      "name": "Record Non-Alert Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -360,
+        2180
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true, severity: $('Evaluate Central Alert Policy').item.json.severity, route: $('Evaluate Central Alert Policy').item.json.route, correlation_id: $('Evaluate Central Alert Policy').item.json.correlation_id } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "0e758770-e136-53ad-8b5e-1d7b4e8090c2",
+      "name": "Respond Event Accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        520,
+        2080
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "ab927b27-2262-58a7-b810-e2601feba77e",
+      "name": "Workflow Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        220,
+        1280
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// Centralized Error Classifier, Secret Redactor, and Bounded Dead-Letter Quarantine.\nconst raw = $json ?? {};\nlet tgReq = null;\ntry { tgReq = $('Authorize & Route Telegram Command').item?.json ?? null; } catch (_) { tgReq = null; }\n\nconst errObj = raw.execution?.error ?? raw.error ?? raw;\nconst statusCode = Number(raw.statusCode ?? raw.status_code ?? errObj.httpCode ?? 0);\nconst msgRaw = String(errObj.message ?? raw.message ?? 'Unexpected workflow execution error');\nconst safeMsg = msgRaw\n  .replace(/(?:Bearer|X-API-Key|x-delta-secret|token|password|secret)\\s*[:=]?\\s*\\S+/gi, '[REDACTED]')\n  .replace(/\\b(?:ghp|gho|AKIA)[A-Za-z0-9_-]{12,}/g, '[REDACTED]')\n  .slice(0, 260);\n\nconst retryAfter = Number(raw.headers?.['retry-after'] ?? 0);\nlet category = 'upstream_or_runtime_error';\nif ([400, 404, 422].includes(statusCode)) category = 'invalid_input_or_not_found';\nelse if ([401, 403].includes(statusCode)) category = 'authentication_or_permission_failure';\nelse if (statusCode === 429) category = 'rate_limit_exceeded';\nelse if (statusCode >= 500) category = 'backend_unavailable';\nelse if (/timeout|ETIMEDOUT/i.test(msgRaw)) category = 'request_timeout';\n\nconst staticData = $getWorkflowStaticData('global');\nif (!Array.isArray(staticData.deadLetterQueue)) staticData.deadLetterQueue = [];\nconst corrId = String(tgReq?.correlation_id ?? raw.correlation_id ?? `err-${Date.now()}`).slice(0, 128);\nstaticData.deadLetterQueue.push({\n  correlation_id: corrId,\n  category,\n  http_status: statusCode || null,\n  message: safeMsg,\n  recorded_at: new Date().toISOString(),\n});\nif (staticData.deadLetterQueue.length > 200) {\n  staticData.deadLetterQueue = staticData.deadLetterQueue.slice(-200);\n}\n\nconst isInteractive = Boolean(tgReq && tgReq.is_telegram_interactive && tgReq.chat_id);\nconst userMessage = statusCode === 429\n  ? `Rate limit reached. Please retry after ${retryAfter > 0 ? retryAfter : 60} seconds.`\n  : `Unable to complete request safely (${category}). Reference: ${corrId}`;\n\nreturn [{\n  json: {\n    is_interactive_telegram: isInteractive,\n    chat_id: tgReq?.chat_id ?? null,\n    category,\n    http_status: statusCode || null,\n    correlation_id: corrId,\n    sanitized_message: safeMsg,\n    user_reply_text: userMessage,\n    notify_admin: !isInteractive || statusCode >= 500 || [401, 403].includes(statusCode),\n    recorded_at: new Date().toISOString(),\n  }\n}];\n"
+      },
+      "id": "f37c39b1-5331-5376-85d3-a20e611265c6",
+      "name": "Classify Error & Quarantine DLQ",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        520,
+        1280
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "25341438-7959-5611-8d27-a37acdcb6a89",
+              "leftValue": "={{ $json.is_interactive_telegram }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "db227541-be98-5a0a-83fa-c4e962ff97b3",
+      "name": "Is Interactive Telegram Error?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        800,
+        1280
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ String($json.chat_id) }}",
+        "text": "={{ $json.user_reply_text }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "8b796ec8-3708-5972-ac70-0ae2219b32f5",
+      "name": "Send Sanitized User Error",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1080,
+        1180
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA Telegram Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "9e71d2ad-6b25-5ff3-9223-743e2d7ae376",
+              "leftValue": "={{ $json.notify_admin }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "aa26bf3b-1927-5df3-b75d-e22ab39e02a7",
+      "name": "Should Notify Error Admin?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1080,
+        1380
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $vars?.DELTA_ADMIN_TELEGRAM_CHAT_ID || $env?.DELTA_ADMIN_TELEGRAM_CHAT_ID || $env?.TELEGRAM_ADMIN_CHAT_ID || 'REPLACE_WITH_ADMIN_TELEGRAM_CHAT_ID' }}",
+        "text": "={{ 'DELTA WORKFLOW ERROR\\nCategory: ' + $json.category + '\\nHTTP: ' + ($json.http_status ?? 'N/A') + '\\nMessage: ' + $json.sanitized_message + '\\nCorrelation: ' + $json.correlation_id }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "79abb7e0-772b-5f34-8ed0-ae007866280e",
+      "name": "Notify Telegram Error Admin",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1360,
+        1340
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "DELTA Telegram Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: { recorded_in_dlq: true, correlation_id: $json.correlation_id } }];"
+      },
+      "id": "687c7144-96e7-5be5-aaa9-239dfec915c2",
+      "name": "Record DLQ Silent Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1360,
+        1500
+      ]
+    }
+  ],
+  "connections": {
+    "Telegram Trigger": {
+      "main": [
+        [
+          {
+            "node": "Authorize & Route Telegram Command",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Authorize & Route Telegram Command": {
+      "main": [
+        [
+          {
+            "node": "Is Duplicate Telegram Update?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Duplicate Telegram Update?": {
+      "main": [
+        [
+          {
+            "node": "Suppress Duplicate Telegram Update",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Processing Ack?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Processing Ack?": {
+      "main": [
+        [
+          {
+            "node": "Send Processing Ack",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Route Command Family",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Processing Ack": {
+      "main": [
+        [
+          {
+            "node": "Restore Parsed Command Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore Parsed Command Context": {
+      "main": [
+        [
+          {
+            "node": "Route Command Family",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route Command Family": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Switch Core Commands",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Switch Intel Commands",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Switch Vuln Commands",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Switch Repo & Deps Commands",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Switch M13 & M14 Commands",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch Core Commands": {
+      "main": [
+        [
+          {
+            "node": "API Status",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "API Overview",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "API Scan",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "API History",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "API Report Summary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "API Report Detail",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch Intel Commands": {
+      "main": [
+        [
+          {
+            "node": "API Domain & IP Intel",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "API Discovery Scan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch Vuln Commands": {
+      "main": [
+        [
+          {
+            "node": "API CVE Lookup",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "API Vuln Assess",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "API Vuln Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch Repo & Deps Commands": {
+      "main": [
+        [
+          {
+            "node": "API Repo Scan",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "API Repo Status",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "API Repo Report",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "API Dependency Scan",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "API Dependency Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch M13 & M14 Commands": {
+      "main": [
+        [
+          {
+            "node": "API M13 Correlate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "API M13 List Investigations",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "API M13 Investigation Report",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "API M14 List Assets",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "API M14 Add Asset",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "API M14 Scan Asset",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "API M14 List Alerts",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "API M14 Ack Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "API M14 Run Hunt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API Status": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API Overview": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API Scan": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API History": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API Report Summary": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API Report Detail": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API Domain & IP Intel": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API Discovery Scan": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API CVE Lookup": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API Vuln Assess": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API Vuln Report": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API Repo Scan": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API Repo Status": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API Repo Report": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API Dependency Scan": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API Dependency Report": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API M13 Correlate": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API M13 List Investigations": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API M13 Investigation Report": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API M14 List Assets": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API M14 Add Asset": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API M14 Scan Asset": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API M14 List Alerts": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API M14 Ack Alert": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API M14 Run Hunt": {
+      "main": [
+        [
+          {
+            "node": "Format Unified Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Unified Telegram Reply": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Telegram Reply": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "M5 API Health Schedule": {
+      "main": [
+        [
+          {
+            "node": "Check API Health",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check API Health": {
+      "main": [
+        [
+          {
+            "node": "Check API Status",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notify Admin (API Health Alert)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check API Status": {
+      "main": [
+        [
+          {
+            "node": "Validate API Health Response",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notify Admin (API Health Alert)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate API Health Response": {
+      "main": [
+        [
+          {
+            "node": "Is API Healthy?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is API Healthy?": {
+      "main": [
+        [
+          {
+            "node": "Record API Health Success",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notify Admin (API Health Alert)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "M6 Scheduled Report Trigger": {
+      "main": [
+        [
+          {
+            "node": "Build Report Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Report Request": {
+      "main": [
+        [
+          {
+            "node": "Fetch DELTA Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch DELTA Summary": {
+      "main": [
+        [
+          {
+            "node": "Fetch Scheduled Monitoring Summary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Handle Scheduled Report Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Scheduled Monitoring Summary": {
+      "main": [
+        [
+          {
+            "node": "Validate and Format Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate and Format Report": {
+      "main": [
+        [
+          {
+            "node": "Should Send Scheduled Report?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Send Scheduled Report?": {
+      "main": [
+        [
+          {
+            "node": "Notify Admin (Scheduled Report)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip Duplicate Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Admin (Scheduled Report)": {
+      "main": [
+        [
+          {
+            "node": "Record Scheduled Report Sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Handle Scheduled Report Error": {
+      "main": [
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "M14 Scheduled Monitoring Trigger": {
+      "main": [
+        [
+          {
+            "node": "Run M14 Due Scheduler",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run M14 Due Scheduler": {
+      "main": [
+        [
+          {
+            "node": "Evaluate M14 Scheduler Alerts",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluate M14 Scheduler Alerts": {
+      "main": [
+        [
+          {
+            "node": "Has Scheduler Alerts?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Scheduler Alerts?": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Central Alert Policy",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Scheduler Idle Cycle",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Trigger (M1-M3 Scan)": {
+      "main": [
+        [
+          {
+            "node": "Validate & Normalize Inbound Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Trigger (M4 Provider)": {
+      "main": [
+        [
+          {
+            "node": "Validate & Normalize Inbound Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Receive DELTA Security Event": {
+      "main": [
+        [
+          {
+            "node": "Validate & Normalize Inbound Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Trigger (M8 Domain Intel)": {
+      "main": [
+        [
+          {
+            "node": "Validate & Normalize Inbound Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Trigger (M9 Discovery)": {
+      "main": [
+        [
+          {
+            "node": "Validate & Normalize Inbound Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Trigger (M10 Vulns)": {
+      "main": [
+        [
+          {
+            "node": "Validate & Normalize Inbound Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Trigger (M11 Repo)": {
+      "main": [
+        [
+          {
+            "node": "Validate & Normalize Inbound Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Trigger (M12 Deps)": {
+      "main": [
+        [
+          {
+            "node": "Validate & Normalize Inbound Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Trigger (M13 Investigation)": {
+      "main": [
+        [
+          {
+            "node": "Validate & Normalize Inbound Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Monitoring Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Validate & Normalize Inbound Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate & Normalize Inbound Event": {
+      "main": [
+        [
+          {
+            "node": "Is Inbound Event Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Inbound Event Valid?": {
+      "main": [
+        [
+          {
+            "node": "Switch Enrichment Type",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject Invalid Event Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch Enrichment Type": {
+      "main": [
+        [
+          {
+            "node": "Fetch M11 Repo Status GET",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Fetch M12 Deps Report GET",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Fetch M13 Investigation GET",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Fetch M14 Asset GET",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Evaluate Central Alert Policy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch M11 Repo Status GET": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Central Alert Policy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch M12 Deps Report GET": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Central Alert Policy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch M13 Investigation GET": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Central Alert Policy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch M14 Asset GET": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Central Alert Policy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluate Central Alert Policy": {
+      "main": [
+        [
+          {
+            "node": "Route Alert Severity",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route Alert Severity": {
+      "main": [
+        [
+          {
+            "node": "Should Escalate to M13?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notify DELTA Admin",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Non-Alert Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Escalate to M13?": {
+      "main": [
+        [
+          {
+            "node": "Escalate Alert to M13 Investigation",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notify DELTA Admin",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Escalate Alert to M13 Investigation": {
+      "main": [
+        [
+          {
+            "node": "Notify DELTA Admin",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify DELTA Admin": {
+      "main": [
+        [
+          {
+            "node": "Respond Event Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Non-Alert Event": {
+      "main": [
+        [
+          {
+            "node": "Respond Event Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Workflow Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Classify Error & Quarantine DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Error & Quarantine DLQ": {
+      "main": [
+        [
+          {
+            "node": "Is Interactive Telegram Error?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Interactive Telegram Error?": {
+      "main": [
+        [
+          {
+            "node": "Send Sanitized User Error",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Should Notify Error Admin?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Notify Error Admin?": {
+      "main": [
+        [
+          {
+            "node": "Notify Telegram Error Admin",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record DLQ Silent Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "DELTA"
+    },
+    {
+      "name": "M1-M15"
+    },
+    {
+      "name": "Master-Workflow"
+    },
+    {
+      "name": "Always-Online-Telegram"
+    }
+  ],
+  "triggerCount": 15,
+  "versionId": "m15a0000-0001-4000-8000-000000000015",
+  "active": false
+}

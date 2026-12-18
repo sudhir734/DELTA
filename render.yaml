@@ -1,0 +1,59 @@
+# DELTA — Render Free Blueprint (₹0/month Tier)
+# Connect persistent PostgreSQL via Supabase Free (DATABASE_URL with ?sslmode=require).
+# NEVER set SQLite DATABASE_PATH on Render's ephemeral filesystem.
+
+services:
+  - type: web
+    name: delta-api
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: pip install --upgrade pip && pip install -r requirements-prod.txt
+    startCommand: uvicorn backend.app:create_app --factory --host 0.0.0.0 --port $PORT --workers 1 --proxy-headers --forwarded-allow-ips='*' --timeout-graceful-shutdown 15
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.10"
+      - key: API_HOST
+        value: "0.0.0.0"
+      - key: API_REQUEST_TIMEOUT_SECONDS
+        value: "30"
+      - key: API_MAX_REQUEST_BYTES
+        value: "16384"
+      - key: MAX_REQUESTS_PER_MINUTE
+        value: "15"
+      - key: DB_POOL_MIN_SIZE
+        value: "1"
+      - key: DB_POOL_MAX_SIZE
+        value: "3"
+      - key: REPORTS_DIR
+        value: /tmp/delta_reports
+      - key: REPORT_RETENTION_HOURS
+        value: "24"
+      - key: MONITORING_MAX_EXECUTION_SECONDS
+        value: "45"
+      - key: TELEGRAM_BOT_TOKEN
+        value: ""
+      - key: DATABASE_URL
+        sync: false
+      - key: DELTA_API_KEYS
+        sync: false
+      - key: DELTA_GATEWAY_API_KEYS
+        sync: false
+      - key: API_CORS_ORIGINS
+        sync: false
+      - key: VIRUSTOTAL_API_KEY
+        sync: false
+      - key: DEPS_SECRET_HMAC_KEY
+        sync: false
+      - key: N8N_WEBHOOK_URL
+        sync: false
+      - key: N8N_MONITORING_WEBHOOK_URL
+        sync: false
+      - key: N8N_WEBHOOK_SECRET
+        sync: false
+      - key: NVD_API_KEY
+        sync: false
+      - key: GITHUB_TOKEN
+        sync: false

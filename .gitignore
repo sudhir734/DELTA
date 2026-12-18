@@ -1,0 +1,48 @@
+.env
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+*.log
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.tsbuildinfo
+dist/
+backups/
+deploy/generated/
+
+# Local secrets and environment files
+.env.*
+!.env.example
+!.env.production.example
+!.env.cloudrun.example
+
+# Frontend dependencies and generated files
+node_modules/
+dashboard/node_modules/
+dashboard/dist/
+
+# Local editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local reports and temporary files
+
+# Exclude Markdown documentation from GitHub
+*.md
